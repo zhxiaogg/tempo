@@ -13,7 +13,7 @@ import (
 // compactor compares) for equal rows, different traces and single-field changes.
 func TestRowsEqualMatchesParquet(t *testing.T) {
 	dc := cgtest.Dedicated
-	sch, _, _ := vparquet5.SchemaWithDynamicChanges(dc)
+	sch, _, _ := vparquet5.SchemaWithDynamicChanges(vparquet5.TraceSchemaConfig{DedicatedColumns: dc})
 	conv := vparquet5.NewTraceConverter(dc)
 	traces := cgtest.Traces(150, 21)
 	rows := func() []*vparquet5.Trace {

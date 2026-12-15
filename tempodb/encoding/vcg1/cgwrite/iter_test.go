@@ -18,7 +18,7 @@ import (
 func TestTraceIteratorRoundTrip(t *testing.T) {
 	traces := cgtest.Traces(2000, 7)
 	dc := cgtest.Dedicated
-	sch, _, _ := vparquet5.SchemaWithDynamicChanges(dc)
+	sch, _, _ := vparquet5.SchemaWithDynamicChanges(vparquet5.TraceSchemaConfig{DedicatedColumns: dc})
 	conv := vparquet5.NewTraceConverter(dc)
 	want := make([]*vparquet5.Trace, len(traces))
 	for i, tr := range traces {

@@ -563,7 +563,7 @@ func TestShardersStartQuery(t *testing.T) {
 				}
 				reqCh := make(chan pipeline.Request)
 				searchReq := &tempopb.SearchRequest{Query: "{}", Start: uint32(start.Unix()), End: uint32(end.Unix())}
-				s.backendRequests(ctx, tenant, parent(ctx), searchReq, &combiner.SearchJobResponse{}, reqCh, func(error) {})
+				s.backendRequests(ctx, tenant, parent(ctx), searchReq, "", &combiner.SearchJobResponse{}, reqCh, func(error) {})
 				drain(reqCh)
 			},
 		},
@@ -578,7 +578,7 @@ func TestShardersStartQuery(t *testing.T) {
 					logger:    log.NewNopLogger(),
 				}
 				reqCh := make(chan pipeline.Request)
-				s.backendRequests(ctx, tenant, parent(ctx), &fakeReq{startValue: uint32(start.Unix()), endValue: uint32(end.Unix())}, reqCh, func(error) {})
+				s.backendRequests(ctx, tenant, parent(ctx), &fakeReq{startValue: uint32(start.Unix()), endValue: uint32(end.Unix())}, "", reqCh, func(error) {})
 				drain(reqCh)
 			},
 		},
@@ -594,7 +594,7 @@ func TestShardersStartQuery(t *testing.T) {
 				}
 				reqCh := make(chan pipeline.Request)
 				req := tempopb.QueryRangeRequest{Query: "{} | rate()", Start: uint64(start.UnixNano()), End: uint64(end.UnixNano()), Step: uint64(time.Minute)}
-				s.backendRequests(ctx, tenant, parent(ctx), req, now.Add(-15*time.Minute), 1000, reqCh, &combiner.QueryRangeJobResponse{})
+				s.backendRequests(ctx, tenant, parent(ctx), req, "", now.Add(-15*time.Minute), 1000, reqCh, &combiner.QueryRangeJobResponse{})
 				drain(reqCh)
 			},
 		},
@@ -608,7 +608,7 @@ func TestShardersStartQuery(t *testing.T) {
 					blockBoundaries: blockboundary.CreateBlockBoundaries(2),
 					estimator:       e,
 				}
-				_, err := s.buildShardedRequests(parent(ctx), &tempopb.TraceByIDRequest{})
+				_, err := s.buildShardedRequests(parent(ctx), &tempopb.TraceByIDRequest{}, "")
 				require.NoError(t, err)
 			},
 		},

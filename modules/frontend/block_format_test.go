@@ -202,7 +202,7 @@ func TestSearchSharderBlockFormat(t *testing.T) {
 				QueryBackendAfter:     time.Hour,
 				IngesterShards:        1,
 				DefaultBlockFormat:    tc.def,
-			}, nil, newJobsPerQueryHistogram(), log.NewNopLogger())
+			}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 
 			q := url.QueryEscape(withHint("{}", tc.hint))
 			req := httptest.NewRequest("GET", fmt.Sprintf("/?start=%d&end=%d&q=%s", now.Add(-3*time.Hour).Unix(), now.Add(-80*time.Minute).Unix(), q), nil)
@@ -236,7 +236,7 @@ func TestQueryRangeSharderBlockFormat(t *testing.T) {
 				TargetBytesPerRequest: defaultTargetBytesPerRequest,
 				QueryBackendAfter:     time.Hour,
 				DefaultBlockFormat:    tc.def,
-			}, nil, false, nil, log.NewNopLogger())
+			}, nil, false, nil, nil, log.NewNopLogger())
 
 			httpReq := api.BuildQueryRangeRequest(httptest.NewRequest("GET", "/", nil), &tempopb.QueryRangeRequest{
 				Query: withHint("{} | rate()", tc.hint),
@@ -297,7 +297,7 @@ func TestTagsSharderBlockFormat(t *testing.T) {
 					TargetBytesPerRequest: defaultTargetBytesPerRequest,
 					QueryBackendAfter:     time.Hour,
 					DefaultBlockFormat:    tc.def,
-				}, api.parse, newJobsPerQueryHistogram(), log.NewNopLogger())
+				}, api.parse, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 
 				path := fmt.Sprintf("%s?start=%d&end=%d", api.path, now.Add(-3*time.Hour).Unix(), now.Add(-80*time.Minute).Unix())
 				if tc.param != "" {
@@ -345,7 +345,7 @@ func TestTraceIDSharderBlockFormat(t *testing.T) {
 				}
 				return pipeline.NewHTTPToAsyncResponse(&http.Response{Body: io.NopCloser(strings.NewReader("")), StatusCode: 404}), nil
 			})
-			sharder := newAsyncTraceIDSharder(&TraceByIDConfig{QueryShards: 3, DefaultBlockFormat: tc.def}, 0, &mockReader{metas: metas}, newJobsPerQueryHistogram(), log.NewNopLogger())
+			sharder := newAsyncTraceIDSharder(&TraceByIDConfig{QueryShards: 3, DefaultBlockFormat: tc.def}, 0, &mockReader{metas: metas}, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 
 			path := "/api/traces/00000000000000000000000000000001"
 			if tc.param != "" {

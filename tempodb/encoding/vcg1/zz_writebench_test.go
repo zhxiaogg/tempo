@@ -185,7 +185,7 @@ func loadTraces(t *testing.T, dir string, n int) (*backend.BlockMeta, []common.I
 	require.NoError(t, err)
 	pf, err := parquet.OpenFile(f, st.Size(), parquet.SkipBloomFilters(true), parquet.SkipPageIndex(true))
 	require.NoError(t, err)
-	_, _, readerOpts := vparquet5.SchemaWithDynamicChanges(meta.DedicatedColumns)
+	_, _, readerOpts := vparquet5.SchemaWithDynamicChanges(vparquet5.TraceSchemaConfig{DedicatedColumns: meta.DedicatedColumns, Options: meta.Options})
 	rd := parquet.NewGenericReader[*vparquet5.Trace](pf, readerOpts...)
 	defer rd.Close()
 
