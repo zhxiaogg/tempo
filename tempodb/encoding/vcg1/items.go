@@ -469,18 +469,16 @@ func (n *genNilItem) prepare(p *pass) error {
 	if err != nil {
 		return err
 	}
-	n.state = make(map[uint32]bool, len(pc))
+	n.state = make(map[uint32]bool)
 	for o, as := range pc {
-		has, any := false, false
 		for _, a := range as {
 			if dv, ok := p.plan.ded[n.level][a.key]; ok && vtClass(a.vt) == vtClass(dv) {
 				continue
 			}
-			any = true
-			has = has || a.key == n.key
-		}
-		if any {
-			n.state[o] = has
+			if a.key == n.key {
+				n.state[o] = true
+				break
+			}
 		}
 	}
 	return nil
@@ -489,7 +487,7 @@ func (n *genNilItem) prepare(p *pass) error {
 func (n *genNilItem) emitNull(*emitter) bool { return false }
 
 func (n *genNilItem) emit(o uint32, e *emitter) bool {
-	if has, ok := n.state[o]; ok && !has {
+	if !n.state[o] {
 		e.add(n.attr, traceql.NewStaticString("nil"))
 		return true
 	}

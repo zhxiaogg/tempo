@@ -415,7 +415,7 @@ func TestBlockRetentionOverrideDisabled(t *testing.T) {
 }
 
 func TestRetainWithConfig(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		t.Run(enc.Version(), func(t *testing.T) {
 			testRetainWithConfig(t, enc.Version())
 		})

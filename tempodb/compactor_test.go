@@ -71,7 +71,7 @@ func (m *mockOverrides) MaxCompactionRangeForTenant(_ string) time.Duration {
 }
 
 func TestCompactionRoundtrip(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		version := enc.Version()
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
@@ -116,9 +116,6 @@ func testCompactionRoundtrip(t *testing.T, targetBlockVersion string) {
 
 	r.EnablePolling(ctx, &mockJobSharder{})
 
-	wal := w.WAL()
-	require.NoError(t, err)
-
 	blockCount := 4
 	recordCount := 50
 
@@ -130,8 +127,7 @@ func testCompactionRoundtrip(t *testing.T, targetBlockVersion string) {
 	for i := 0; i < blockCount; i++ {
 		blockID := backend.NewUUID()
 		meta := &backend.BlockMeta{BlockID: blockID, TenantID: testTenantID}
-		head, err := wal.NewBlock(meta, model.CurrentEncoding)
-		require.NoError(t, err)
+		head := newTestWALBlock(t, w, targetBlockVersion, meta)
 
 		for j := 0; j < recordCount; j++ {
 			id := test.ValidTraceID(nil)
@@ -220,7 +216,7 @@ func testCompactionRoundtrip(t *testing.T, targetBlockVersion string) {
 }
 
 func TestSameIDCompaction(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		t.Run(enc.Version(), func(t *testing.T) {
 			testSameIDCompaction(t, enc.Version())
 		})
@@ -264,9 +260,6 @@ func testSameIDCompaction(t *testing.T, targetBlockVersion string) {
 
 	r.EnablePolling(ctx, &mockJobSharder{})
 
-	wal := w.WAL()
-	require.NoError(t, err)
-
 	dec := model.MustNewSegmentDecoder(v1.Encoding)
 
 	blockCount := 5
@@ -302,8 +295,7 @@ func testSameIDCompaction(t *testing.T, targetBlockVersion string) {
 	for i := 0; i < blockCount; i++ {
 		blockID := backend.NewUUID()
 		meta := &backend.BlockMeta{BlockID: blockID, TenantID: testTenantID}
-		head, err := wal.NewBlock(meta, v1.Encoding)
-		require.NoError(t, err)
+		head := newTestWALBlockWithEncoding(t, w, targetBlockVersion, meta, v1.Encoding)
 
 		for j := 0; j < recordCount; j++ {
 			req := allReqs[j]
@@ -574,7 +566,7 @@ func TestCompactionIteratesThroughTenants(t *testing.T) {
 }
 
 func TestCompactionHonorsBlockStartEndTimes(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		t.Run(enc.Version(), func(t *testing.T) {
 			t.Parallel()
 			testCompactionHonorsBlockStartEndTimes(t, enc.Version())
@@ -645,7 +637,7 @@ func testCompactionHonorsBlockStartEndTimes(t *testing.T, targetBlockVersion str
 }
 
 func TestCompactionDropsTraces(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		t.Run(enc.Version(), func(t *testing.T) {
 			t.Parallel()
 			testCompactionDropsTraces(t, enc.Version())
@@ -678,9 +670,6 @@ func testCompactionDropsTraces(t *testing.T, targetBlockVersion string) {
 	}, nil, log.NewNopLogger())
 	require.NoError(t, err)
 
-	wal := w.WAL()
-	require.NoError(t, err)
-
 	dec := model.MustNewSegmentDecoder(v1.Encoding)
 
 	recordCount := 100
@@ -689,8 +678,7 @@ func testCompactionDropsTraces(t *testing.T, targetBlockVersion string) {
 	// write a bunch of dummy data
 	blockID := backend.NewUUID()
 	meta := &backend.BlockMeta{BlockID: blockID, TenantID: testTenantID}
-	head, err := wal.NewBlock(meta, v1.Encoding)
-	require.NoError(t, err)
+	head := newTestWALBlockWithEncoding(t, w, targetBlockVersion, meta, v1.Encoding)
 
 	for j := 0; j < recordCount; j++ {
 		id := test.ValidTraceID(nil)
@@ -783,7 +771,7 @@ func TestDoForAtLeast(t *testing.T) {
 }
 
 func TestCompactWithConfig(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		t.Run(enc.Version(), func(t *testing.T) {
 			t.Parallel()
 			testCompactWithConfig(t, enc.Version())
@@ -841,7 +829,7 @@ func testCompactWithConfig(t *testing.T, targetBlockVersion string) {
 }
 
 func TestCompactWithConfigSkipsMissingBlocks(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		t.Run(enc.Version(), func(t *testing.T) {
 			t.Parallel()
 			testCompactWithConfigSkipsMissingBlocks(t, enc.Version())
@@ -976,11 +964,10 @@ func cutTestBlockWithTraces(t testing.TB, w Writer, data []testData) common.Back
 func cutTestBlockWithDedicatedColumns(t testing.TB, w Writer, dc backend.DedicatedColumns, data []testData) common.BackendBlock {
 	dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
-	wal := w.WAL()
+	blockVersion := w.(*readerWriter).cfg.Block.Version
 
 	meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID, DedicatedColumns: dc}
-	head, err := wal.NewBlock(meta, model.CurrentEncoding)
-	require.NoError(t, err)
+	head := newTestWALBlock(t, w, blockVersion, meta)
 
 	for _, d := range data {
 		writeTraceToWal(t, head, dec, d.id, d.t, d.start, d.end)
@@ -996,11 +983,10 @@ func cutTestBlocks(t testing.TB, w Writer, tenantID string, blockCount int, reco
 	blocks := make([]common.BackendBlock, 0)
 	dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
-	wal := w.WAL()
+	blockVersion := w.(*readerWriter).cfg.Block.Version
 	for i := 0; i < blockCount; i++ {
 		meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: tenantID}
-		head, err := wal.NewBlock(meta, model.CurrentEncoding)
-		require.NoError(t, err)
+		head := newTestWALBlock(t, w, blockVersion, meta)
 
 		for j := 0; j < recordCount; j++ {
 			id := makeTraceID(i, j)

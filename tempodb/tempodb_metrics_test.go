@@ -21,6 +21,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
 	"github.com/stretchr/testify/require"
@@ -2716,11 +2717,18 @@ var expectedCompareTs = []*tempopb.TimeSeries{
 //   - Level 2: Results after first aggregation simulating multiple sources
 //   - Level 3: Final aggregation results
 func TestTempoDBQueryRange(t *testing.T) {
+	for _, blockVersion := range []string{vparquet5.VersionString, vcg1.VersionString} {
+		t.Run(blockVersion, func(t *testing.T) {
+			testTempoDBQueryRange(t, blockVersion)
+		})
+	}
+}
+
+func testTempoDBQueryRange(t *testing.T, blockVersion string) {
 	var (
-		ctx          = t.Context()
-		tempDir      = t.TempDir()
-		blockVersion = vparquet5.VersionString
-		e            = traceql.NewEngine()
+		ctx     = t.Context()
+		tempDir = t.TempDir()
+		e       = traceql.NewEngine()
 	)
 
 	dc := backend.DedicatedColumns{
@@ -2728,6 +2736,10 @@ func TestTempoDBQueryRange(t *testing.T) {
 		{Scope: "resource", Name: "res-dedicated.02", Type: "string"},
 		{Scope: "span", Name: "span-dedicated.01", Type: "string"},
 		{Scope: "span", Name: "span-dedicated.02", Type: "string"},
+	}
+	walVersion := blockVersion
+	if blockVersion == vcg1.VersionString {
+		walVersion = vparquet5.VersionString
 	}
 	r, w, c, err := New(&Config{
 		Backend: backend.Local,
@@ -2744,6 +2756,7 @@ func TestTempoDBQueryRange(t *testing.T) {
 		WAL: &wal.Config{
 			Filepath:       path.Join(tempDir, "wal"),
 			IngestionSlack: time.Since(time.Time{}),
+			Version:        walVersion,
 		},
 		Search: &SearchConfig{
 			ChunkSizeBytes:  1_000_000,
@@ -2762,12 +2775,8 @@ func TestTempoDBQueryRange(t *testing.T) {
 
 	r.EnablePolling(ctx, &mockJobSharder{})
 
-	// Write to wal
-	wal := w.WAL()
-
 	meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID, DedicatedColumns: dc}
-	head, err := wal.NewBlock(meta, model.CurrentEncoding)
-	require.NoError(t, err)
+	head := newTestWALBlock(t, w, blockVersion, meta)
 	dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
 	knownTraceID, err := util.HexStringToTraceID(queryRangeTestCasesTraceIDHex)

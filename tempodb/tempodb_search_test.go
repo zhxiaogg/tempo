@@ -32,6 +32,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet4"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
@@ -43,7 +44,7 @@ const attributeWithTerminalChars = `{ } ( ) = ~ ! < > & | ^`
 
 func TestSearchCompleteBlock(t *testing.T) {
 	t.Parallel()
-	for _, v := range encoding.AllEncodingsForWrites() {
+	for _, v := range allBackendWriteEncodings() {
 		vers := v.Version()
 		t.Run(vers, func(t *testing.T) {
 			t.Parallel()
@@ -62,8 +63,8 @@ func TestSearchCompleteBlock(t *testing.T) {
 				traceQLDuration,
 			)
 		})
-		if vers == vparquet4.VersionString || vers == vparquet5.VersionString {
-			t.Run("event/link/instrumentation query", func(t *testing.T) {
+		if vers == vparquet4.VersionString || vers == vparquet5.VersionString || vers == vcg1.VersionString {
+			t.Run("event/link/instrumentation query/"+vers, func(t *testing.T) {
 				runEventLinkInstrumentationSearchTest(t, vers)
 			})
 		}
@@ -1723,13 +1724,13 @@ func tagNamesRunner(t *testing.T, _ *tempopb.Trace, _ *tempopb.TraceSearchMetada
 
 			actualMap := valueCollector.Strings()
 
-			if (bm.Version == vparquet4.VersionString || bm.Version == vparquet5.VersionString) && (tc.name == "resource match" || tc.name == "span match") {
+			if (bm.Version == vparquet4.VersionString || bm.Version == vparquet5.VersionString || bm.Version == vcg1.VersionString) && (tc.name == "resource match" || tc.name == "span match") {
 				// v4 has scope, events, and links
 				tc.expected["instrumentation"] = []string{"scope-attr-str"}
 				tc.expected["event"] = []string{"event-dedicated.01", "exception.message"}
 				tc.expected["link"] = []string{"relation"}
 			}
-			if bm.Version == vparquet5.VersionString && tc.name == "no matches" {
+			if (bm.Version == vparquet5.VersionString || bm.Version == vcg1.VersionString) && tc.name == "no matches" {
 				// vp5 does not have well-known attribute columns
 				// Include all expected dedicated attribute names
 				tc.expected["resource"] = []string{"res-dedicated.01", "res-dedicated.02", "service.name"}
@@ -1954,7 +1955,45 @@ func actualForExpectedMeta(wantMeta *tempopb.TraceSearchMetadata, res *tempopb.S
 	return nil
 }
 
+// allBackendWriteEncodings returns all encodings that can write backend blocks, including vCG1
+// (which has no WAL format and is therefore excluded from encoding.AllEncodingsForWrites).
+func allBackendWriteEncodings() []encoding.VersionedEncoding {
+	return append(encoding.AllEncodingsForWrites(), vcg1.Encoding{})
+}
+
+// newTestWALBlock returns a WAL block suitable for feeding w.CompleteBlock.
+// vCG1 has no WAL format, so tests stage traces in a vParquet5 WAL before flushing to vCG1.
+func newTestWALBlock(t testing.TB, w Writer, blockVersion string, meta *backend.BlockMeta) common.WALBlock {
+	t.Helper()
+	return newTestWALBlockWithEncoding(t, w, blockVersion, meta, model.CurrentEncoding)
+}
+
+func newTestWALBlockWithEncoding(t testing.TB, w Writer, blockVersion string, meta *backend.BlockMeta, enc string) common.WALBlock {
+	t.Helper()
+	wStore := w.WAL()
+	if blockVersion == vcg1.VersionString {
+		slack := time.Since(time.Time{})
+		if rw, ok := w.(*readerWriter); ok && rw.cfg != nil && rw.cfg.WAL != nil {
+			slack = rw.cfg.WAL.IngestionSlack
+		}
+		var err error
+		wStore, err = wal.New(&wal.Config{
+			Filepath:       t.TempDir(),
+			IngestionSlack: slack,
+			Version:        vparquet5.VersionString,
+		})
+		require.NoError(t, err)
+	}
+	head, err := wStore.NewBlock(meta, enc)
+	require.NoError(t, err)
+	return head
+}
+
 func testingConfig(dir string, version string, dc backend.DedicatedColumns) *Config {
+	walVersion := version
+	if version == vcg1.VersionString {
+		walVersion = vparquet5.VersionString
+	}
 	return &Config{
 		Backend: backend.Local,
 		Local: &local.Config{
@@ -1970,6 +2009,7 @@ func testingConfig(dir string, version string, dc backend.DedicatedColumns) *Con
 		WAL: &wal.Config{
 			Filepath:       path.Join(dir, "wal"),
 			IngestionSlack: time.Since(time.Time{}),
+			Version:        walVersion,
 		},
 		Search: &SearchConfig{
 			ChunkSizeBytes:  1_000_000,
@@ -2008,12 +2048,8 @@ func runCompleteBlockSearchTest(t *testing.T, blockVersion string, runners ...ru
 	wantID, wantTr, start, end, wantMeta := makeExpectedTrace(nil)
 	searchesThatMatch, searchesThatDontMatch := searchTestSuite()
 
-	// Write to wal
-	wal := w.WAL()
-
 	meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID, DedicatedColumns: dc}
-	head, err := wal.NewBlock(meta, model.CurrentEncoding)
-	require.NoError(t, err)
+	head := newTestWALBlock(t, w, blockVersion, meta)
 	dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
 	totalTraces := 50
@@ -2110,12 +2146,8 @@ func runEventLinkInstrumentationSearchTest(t *testing.T, blockVersion string) {
 		},
 	}
 
-	// Write to wal
-	wal := w.WAL()
-
 	meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID, DedicatedColumns: dc}
-	head, err := wal.NewBlock(meta, model.CurrentEncoding)
-	require.NoError(t, err)
+	head := newTestWALBlock(t, w, blockVersion, meta)
 	dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
 	totalTraces := 50
@@ -2697,7 +2729,7 @@ func TestSearchForTagsAndTagValues(t *testing.T) {
 }
 
 func TestSearchByShortTraceID(t *testing.T) {
-	for _, v := range encoding.AllEncodingsForWrites() {
+	for _, v := range allBackendWriteEncodings() {
 		blockVersion := v.Version()
 
 		tempDir := t.TempDir()
@@ -2716,12 +2748,8 @@ func TestSearchByShortTraceID(t *testing.T) {
 		r.EnablePolling(ctx, &mockJobSharder{})
 		wantID, wantTr, start, end, wantMeta := makeExpectedTrace(traceID)
 
-		// Write to wal
-		wal := w.WAL()
-
 		meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID}
-		head, err := wal.NewBlock(meta, model.CurrentEncoding)
-		require.NoError(t, err)
+		head := newTestWALBlock(t, w, blockVersion, meta)
 		dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
 		totalTraces := 50

@@ -768,7 +768,7 @@ func TestSearchCompactedBlocks(t *testing.T) {
 
 func TestCompleteBlock(t *testing.T) {
 	for _, from := range encoding.AllEncodingsForWrites() {
-		for _, to := range encoding.AllEncodingsForWrites() {
+		for _, to := range allBackendWriteEncodings() {
 			t.Run(fmt.Sprintf("%s->%s", from.Version(), to.Version()), func(t *testing.T) {
 				t.Parallel()
 				testCompleteBlock(t, from.Version(), to.Version())
@@ -849,7 +849,7 @@ func testCompleteBlock(t *testing.T, from, to string) {
 }
 
 func TestCompleteBlockHonorsStartStopTimes(t *testing.T) {
-	for _, enc := range encoding.AllEncodingsForWrites() {
+	for _, enc := range allBackendWriteEncodings() {
 		version := enc.Version()
 		t.Run(version, func(t *testing.T) {
 			testCompleteBlockHonorsStartStopTimes(t, version)
@@ -880,15 +880,12 @@ func testCompleteBlockHonorsStartStopTimes(t *testing.T, targetBlockVersion stri
 
 	dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
 
-	wal := w.WAL()
-
 	now := time.Now()
 	oneHourAgo := now.Add(-1 * time.Hour).Unix()
 	oneHour := now.Add(time.Hour).Unix()
 
 	meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID}
-	block, err := wal.NewBlock(meta, model.CurrentEncoding)
-	require.NoError(t, err, "unexpected error creating block")
+	block := newTestWALBlock(t, w, targetBlockVersion, meta)
 
 	// Write a trace from 1 hour ago.
 	// The wal slack time will adjust it to 1 minute ago
