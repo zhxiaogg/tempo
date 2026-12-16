@@ -232,6 +232,22 @@ func (w *fileWriter) EndRow(t int) error {
 	return w.tables[t].endRow(w)
 }
 
+// CutPage forces a page cut on all leader groups (and their CutWith followers) of table t
+// if they have pending rows.
+func (w *fileWriter) CutPage(t int) error {
+	if w.closed {
+		return errWriterClosed
+	}
+	for _, g := range w.tables[t].groups {
+		if g.g.cutWith < 0 && g.rows > 0 {
+			if err := g.cutPage(w); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // AddSemi appends one semi-structured key-value entry to semi-structured column semiIdx
 // (writing to both row-major and key-major copies if present).
 func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry [2]int32, key string, val SemiValue) error {
@@ -285,7 +301,11 @@ func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry [2]int32, key string
 		} else {
 			et.null(cg.AtBool)
 		}
-		et.null(cg.AtUnsupported)
+		if val.Type == cg.VTUnsupported {
+			et.bytes(cg.AtUnsupported, val.str)
+		} else {
+			et.null(cg.AtUnsupported)
+		}
 		if err := et.endRow(w); err != nil {
 			return err
 		}

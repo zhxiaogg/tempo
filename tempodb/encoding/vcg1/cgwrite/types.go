@@ -62,6 +62,7 @@ func SemiBool(v bool) SemiValue {
 	return SemiValue{Type: cg.VTBool, num: n}
 }
 func SemiNone(vtype uint8) SemiValue        { return SemiValue{Type: vtype} }
+func SemiUnsupported(v []byte) SemiValue    { return SemiValue{Type: cg.VTUnsupported, str: v} }
 func SemiStrArray(v [][]byte) SemiValue     { return SemiValue{Type: cg.VTStrArr, arr: v} }
 func SemiIntArray(v []int64) SemiValue      { return SemiValue{Type: cg.VTIntArr, arr: v} }
 func SemiDoubleArray(v []float64) SemiValue { return SemiValue{Type: cg.VTDoubleArr, arr: v} }
@@ -76,6 +77,7 @@ type Writer interface {
 	AppendBytes(t, c int, v []byte)
 	AppendNull(t, c int)
 	EndRow(t int) error
+	CutPage(t int) error
 
 	AddSemi(semiIdx int, row uint32, carry [2]int32, key string, val SemiValue) error
 

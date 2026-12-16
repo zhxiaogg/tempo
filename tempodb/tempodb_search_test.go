@@ -32,6 +32,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet4"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
@@ -62,8 +63,8 @@ func TestSearchCompleteBlock(t *testing.T) {
 				traceQLDuration,
 			)
 		})
-		if vers == vparquet4.VersionString || vers == vparquet5.VersionString {
-			t.Run("event/link/instrumentation query", func(t *testing.T) {
+		if vers == vparquet4.VersionString || vers == vparquet5.VersionString || vers == vcg1.VersionString {
+			t.Run("event/link/instrumentation query/"+vers, func(t *testing.T) {
 				runEventLinkInstrumentationSearchTest(t, vers)
 			})
 		}
@@ -1723,13 +1724,13 @@ func tagNamesRunner(t *testing.T, _ *tempopb.Trace, _ *tempopb.TraceSearchMetada
 
 			actualMap := valueCollector.Strings()
 
-			if (bm.Version == vparquet4.VersionString || bm.Version == vparquet5.VersionString) && (tc.name == "resource match" || tc.name == "span match") {
+			if (bm.Version == vparquet4.VersionString || bm.Version == vparquet5.VersionString || bm.Version == vcg1.VersionString) && (tc.name == "resource match" || tc.name == "span match") {
 				// v4 has scope, events, and links
 				tc.expected["instrumentation"] = []string{"scope-attr-str"}
 				tc.expected["event"] = []string{"event-dedicated.01", "exception.message"}
 				tc.expected["link"] = []string{"relation"}
 			}
-			if bm.Version == vparquet5.VersionString && tc.name == "no matches" {
+			if (bm.Version == vparquet5.VersionString || bm.Version == vcg1.VersionString) && tc.name == "no matches" {
 				// vp5 does not have well-known attribute columns
 				// Include all expected dedicated attribute names
 				tc.expected["resource"] = []string{"res-dedicated.01", "res-dedicated.02", "service.name"}
