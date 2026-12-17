@@ -563,7 +563,7 @@ func TestBuildShardedRequestsCost(t *testing.T) {
 			ctx := user.InjectOrgID(context.Background(), "blerg")
 			req := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
 
-			reqs, err := sharder.buildShardedRequests(pipeline.NewHTTPRequest(req), &tempopb.TraceByIDRequest{})
+			reqs, err := sharder.buildShardedRequests(pipeline.NewHTTPRequest(req), &tempopb.TraceByIDRequest{}, "")
 			require.NoError(t, err)
 
 			actual := make([]jobcost.Cost, 0, len(reqs))
