@@ -9,6 +9,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/cache"
 	"github.com/grafana/tempo/v3/pkg/usagestats"
 	"github.com/grafana/tempo/v3/tempodb"
+	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/blocklist"
 )
 
@@ -79,4 +80,14 @@ func (s *store) stopping(_ error) error {
 	s.Reader.Shutdown()
 
 	return nil
+}
+
+// SecondaryBlockMeta reads meta.<version>.json for a co-located secondary block format.
+func (s *store) SecondaryBlockMeta(ctx context.Context, tenantID string, blockID backend.UUID, version string) (*backend.BlockMeta, error) {
+	if r, ok := s.Reader.(interface {
+		SecondaryBlockMeta(context.Context, string, backend.UUID, string) (*backend.BlockMeta, error)
+	}); ok {
+		return r.SecondaryBlockMeta(ctx, tenantID, blockID, version)
+	}
+	return nil, backend.ErrDoesNotExist
 }
