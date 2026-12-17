@@ -3,7 +3,10 @@
 // split stay in agreement.
 package blocksharding
 
-import "github.com/grafana/tempo/v3/tempodb/backend"
+import (
+	"github.com/grafana/tempo/v3/tempodb/backend"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
+)
 
 // PagesPerRequest returns an integer value that indicates the number of pages
 // that should be searched per query. This value is based on the target number of bytes
@@ -11,6 +14,10 @@ import "github.com/grafana/tempo/v3/tempodb/backend"
 func PagesPerRequest(m *backend.BlockMeta, bytesPerRequest int) int {
 	if m.Size_ == 0 || m.TotalRecords == 0 {
 		return 0
+	}
+	// vCG1 queries are sharded 1 job per block rather than by sub-block page ranges.
+	if m.Version == vcg1.VersionString {
+		return int(m.TotalRecords)
 	}
 	// if the block is smaller than the bytesPerRequest, we can search the entire block
 	if m.Size_ < uint64(bytesPerRequest) {

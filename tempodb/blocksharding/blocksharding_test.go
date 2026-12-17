@@ -26,6 +26,11 @@ func TestPagesPerRequest(t *testing.T) {
 		{"one page per request when pages are target-sized", meta(400, 4), 100, 1},
 		{"small pages are grouped up to the target", meta(400, 8), 100, 2},
 		{"a page larger than the target still gets one", meta(1000, 2), 100, 1},
+		{"vCG1 is always one job per block regardless of target bytes", func() *backend.BlockMeta {
+			m := backend.NewBlockMeta("t", uuid.New(), "vCG1")
+			m.Size_, m.TotalRecords = 10_000, 8
+			return m
+		}(), 100, 8},
 		{"no size means no answer", meta(0, 4), 100, 0},
 		{"no records means no answer", meta(400, 0), 100, 0},
 	} {
