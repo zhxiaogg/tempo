@@ -27,8 +27,9 @@ var _ tempodb.WriteableBlock = (*WriteableBlock)(nil)
 type WriteableBlock struct {
 	backendBlock common.BackendBlock
 
-	reader backend.Reader
-	writer backend.Writer
+	reader    backend.Reader
+	writer    backend.Writer
+	secondary bool
 
 	flushedTime atomic.Int64 // protecting flushedTime b/c it's accessed from the store on flush and from the ingester instance checking flush time
 }
@@ -41,12 +42,30 @@ func NewWriteableBlock(backendBlock common.BackendBlock, r backend.Reader, w bac
 	}
 }
 
+// NewSecondaryWriteableBlock ships a secondary-format block into the same block
+// directory as the primary block, writing meta.<version>.json and skipping blooms
+// and the nocompact flag.
+func NewSecondaryWriteableBlock(backendBlock common.BackendBlock, r backend.Reader, w backend.Writer) tempodb.WriteableBlock {
+	return &WriteableBlock{
+		backendBlock: backendBlock,
+		reader:       r,
+		writer:       w,
+		secondary:    true,
+	}
+}
+
 func (b *WriteableBlock) BlockMeta() *backend.BlockMeta { return b.backendBlock.BlockMeta() }
 
 func (b *WriteableBlock) Write(ctx context.Context, w backend.Writer) error {
+	if b.secondary {
+		w = backend.NewSecondaryWriter(w, b.BlockMeta().Version)
+	}
 	err := encoding.CopyBlock(ctx, b.BlockMeta(), b.reader, w)
 	if err != nil {
 		return fmt.Errorf("error copying block from local to remote backend: %w", err)
+	}
+	if b.secondary {
+		return nil
 	}
 
 	err = b.setFlushed(ctx)

@@ -1144,3 +1144,150 @@ func countTraces(resps []*tempopb.TraceByIDResponse) int {
 	}
 	return n
 }
+
+type sliceTraceIterator struct {
+	ids    []common.ID
+	traces []*tempopb.Trace
+	idx    int
+}
+
+func (s *sliceTraceIterator) Next(context.Context) (common.ID, *tempopb.Trace, error) {
+	if s.idx >= len(s.ids) {
+		return nil, nil, nil
+	}
+	id, tr := s.ids[s.idx], s.traces[s.idx]
+	s.idx++
+	return id, tr, nil
+}
+
+func (s *sliceTraceIterator) Close() {}
+
+func TestCompactWithConfigSecondaryFormat(t *testing.T) {
+	tempDir := t.TempDir()
+	localCfg := &local.Config{Path: path.Join(tempDir, "traces")}
+	rawR, rawW, _, err := local.New(localCfg)
+	require.NoError(t, err)
+	backendR := backend.NewReader(rawR)
+	backendW := backend.NewWriter(rawW)
+
+	blockCfg := &common.BlockConfig{
+		BloomFP:             .01,
+		BloomShardSizeBytes: 100_000,
+		Version:             "vParquet5",
+	}
+	r, _, c, err := New(&Config{
+		Backend: backend.Local,
+		Pool: &pool.Config{
+			MaxWorkers: 10,
+			QueueDepth: 100,
+		},
+		Local:         localCfg,
+		Block:         blockCfg,
+		WAL:           &wal.Config{Filepath: path.Join(tempDir, "wal")},
+		BlocklistPoll: 0,
+	}, nil, log.NewNopLogger())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.EnablePolling(ctx, &mockJobSharder{})
+	rw := r.(*readerWriter)
+
+	vp5Enc, err := encoding.FromVersionForWrites("vParquet5")
+	require.NoError(t, err)
+	cgEnc, err := encoding.FromVersionForWrites("vCG1")
+	require.NoError(t, err)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	var (
+		vp5Metas []*backend.BlockMeta
+		traceIDs [][]byte
+	)
+	for i := 0; i < 4; i++ {
+		id := make([]byte, 16)
+		binary.BigEndian.PutUint64(id[8:], uint64(i+1))
+		tr := test.MakeTrace(2, id)
+		traceIDs = append(traceIDs, id)
+
+		blockID := backend.NewUUID()
+
+		// Secondary format (data.vcg1 + meta.vcg1.json) in the same block directory.
+		cgMeta := backend.NewBlockMeta(testTenantID, uuid.UUID(blockID), "vCG1")
+		cgMeta.StartTime = now.Add(-time.Minute)
+		cgMeta.EndTime = now
+		cgMeta.TotalObjects = 1
+		cgMeta.ReplicationFactor = 1
+		_, err = cgEnc.CreateBlock(ctx, blockCfg, cgMeta, &sliceTraceIterator{ids: []common.ID{id}, traces: []*tempopb.Trace{tr}}, backendR, backend.NewSecondaryWriter(backendW, "vCG1"))
+		require.NoError(t, err)
+
+		// Primary format (data.parquet + bloom-* + meta.json) with secondary_version option.
+		vp5Meta := backend.NewBlockMeta(testTenantID, uuid.UUID(blockID), "vParquet5")
+		vp5Meta.StartTime = now.Add(-time.Minute)
+		vp5Meta.EndTime = now
+		vp5Meta.TotalObjects = 1
+		vp5Meta.ReplicationFactor = 1
+		vp5Meta.Options = map[string]string{backend.OptionSecondaryVersion: "vCG1"}
+		vp5Meta, err = vp5Enc.CreateBlock(ctx, blockCfg, vp5Meta, &sliceTraceIterator{ids: []common.ID{id}, traces: []*tempopb.Trace{tr}}, backendR, backendW)
+		require.NoError(t, err)
+		vp5Metas = append(vp5Metas, vp5Meta)
+	}
+
+	rw.pollBlocklist(ctx)
+	require.Len(t, r.BlockMetas(testTenantID), 4, "single meta.json per dual-format block")
+
+	compactorCfg := &CompactorConfig{MaxCompactionRange: 24 * time.Hour}
+
+	// Level 0 -> Level 1: compacts both vParquet5 and co-located vCG1 into the same output BlockID.
+	outA, err := c.CompactWithConfig(ctx, vp5Metas[:2], testTenantID, compactorCfg, &mockSharder{}, &mockOverrides{})
+	require.NoError(t, err)
+	require.Len(t, outA, 1)
+	require.Equal(t, "vParquet5", outA[0].Version)
+	require.Equal(t, "vCG1", outA[0].Options[backend.OptionSecondaryVersion])
+
+	outB, err := c.CompactWithConfig(ctx, vp5Metas[2:], testTenantID, compactorCfg, &mockSharder{}, &mockOverrides{})
+	require.NoError(t, err)
+	require.Len(t, outB, 1)
+	require.Equal(t, "vParquet5", outB[0].Version)
+	require.Equal(t, "vCG1", outB[0].Options[backend.OptionSecondaryVersion])
+
+	// Level 1 -> Level 2: secondary format stays co-located across compaction levels.
+	rw.pollBlocklist(ctx)
+	outL2, err := c.CompactWithConfig(ctx, []*backend.BlockMeta{outA[0], outB[0]}, testTenantID, compactorCfg, &mockSharder{}, &mockOverrides{})
+	require.NoError(t, err)
+	require.Len(t, outL2, 1)
+	require.Equal(t, "vParquet5", outL2[0].Version)
+	require.Equal(t, "vCG1", outL2[0].Options[backend.OptionSecondaryVersion])
+
+	// Verify meta.vcg1.json exists in the L2 block directory with vCG1 version and non-zero size.
+	cgL2Meta, err := rw.SecondaryBlockMeta(ctx, testTenantID, outL2[0].BlockID, "vCG1")
+	require.NoError(t, err)
+	require.Equal(t, outL2[0].BlockID, cgL2Meta.BlockID)
+	require.Equal(t, "vCG1", cgL2Meta.Version)
+	require.Greater(t, cgL2Meta.Size_, uint64(0))
+	require.Equal(t, int64(4), cgL2Meta.TotalObjects)
+
+	// All L0 blocks must be marked compacted.
+	for _, m := range vp5Metas {
+		_, compactedMeta, err := r.BlockMeta(ctx, testTenantID, m.BlockID)
+		require.NoError(t, err)
+		require.NotNil(t, compactedMeta)
+	}
+
+	// All 4 traces must be readable from both vParquet5 and vCG1 in the same L2 block directory.
+	secRouted := *outL2[0]
+	secRouted.Version = "vCG1"
+	secRouted.FooterSize = 0
+	for _, meta := range []*backend.BlockMeta{outL2[0], &secRouted} {
+		for _, id := range traceIDs {
+			resps, _, err := r.Find(ctx, testTenantID, &tempopb.TraceByIDRequest{
+				TraceID:    id,
+				QueryMode:  "blocks",
+				BlockStart: "00000000000000000000000000000000",
+				BlockEnd:   "ffffffffffffffffffffffffffffffff",
+				Blocks:     backend.TraceByIDBlocksFromMetas([]*backend.BlockMeta{meta}),
+			}, common.DefaultSearchOptions())
+			require.NoError(t, err)
+			require.Equal(t, 1, countTraces(resps), "trace not found in %s format of L2 block", meta.Version)
+		}
+	}
+}

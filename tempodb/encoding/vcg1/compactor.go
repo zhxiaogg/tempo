@@ -167,7 +167,7 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 
 		if cur == nil {
 			meta := &backend.BlockMeta{
-				BlockID:           backend.NewUUID(),
+				BlockID:           c.opts.NextOutputBlockID(len(newCompactedBlocks)),
 				TenantID:          inputs[0].TenantID,
 				TotalObjects:      recordsPerBlock, // just an estimate, for the bloom
 				ReplicationFactor: replicationFactor,

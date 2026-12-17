@@ -9,7 +9,7 @@ import (
 )
 
 // ObjectName is the name of the block object.
-const ObjectName = "block.cg"
+const ObjectName = "data.vcg1"
 
 // BackendRangeReader reads one object of a block through a Tempo backend.Reader.
 type BackendRangeReader struct {

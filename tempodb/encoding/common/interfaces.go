@@ -81,6 +81,10 @@ type CompactionOptions struct {
 	// of the trace to be compacted. If the function returns true, the trace will be dropped.
 	DropObject func(ID) bool
 
+	// OutputBlockID optionally chooses the BlockID for the i-th output block (0-indexed).
+	// When nil, NextOutputBlockID returns a fresh random UUID.
+	OutputBlockID func(index int) backend.UUID
+
 	ObjectsCombined   func(compactionLevel, objects int)
 	ObjectsWritten    func(compactionLevel, objects int)
 	BytesWritten      func(compactionLevel, bytes int)
@@ -89,6 +93,15 @@ type CompactionOptions struct {
 	DisconnectedTrace func()
 	RootlessTrace     func()
 	DedupedSpans      func(replFactor, dedupedSpans int)
+}
+
+// NextOutputBlockID returns the BlockID for the i-th compacted output block,
+// delegating to OutputBlockID when set and falling back to a fresh random UUID.
+func (o CompactionOptions) NextOutputBlockID(index int) backend.UUID {
+	if o.OutputBlockID != nil {
+		return o.OutputBlockID(index)
+	}
+	return backend.NewUUID()
 }
 
 type Iterator interface {

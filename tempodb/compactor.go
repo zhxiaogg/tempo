@@ -394,6 +394,13 @@ func (rw *readerWriter) CompactWithConfig(ctx context.Context, blockMetas []*bac
 		return nil, err
 	}
 
+	// If the primary blocks carry a secondary format (e.g. data.vcg1 + meta.vcg1.json),
+	// compact the secondary format into the same output BlockID(s) before marking the
+	// old blocks compacted.
+	if err := rw.compactSecondaryBlocks(ctx, tenantID, blockMetas, newCompactedBlocks, opts); err != nil {
+		return nil, err
+	}
+
 	// mark old blocks compacted, so they don't show up in polling
 	if err := markCompacted(rw, tenantID, blockMetas, newCompactedBlocks); err != nil {
 		return nil, err
@@ -426,6 +433,81 @@ func (rw *readerWriter) CompactWithConfig(ctx context.Context, blockMetas []*bac
 	level.Info(rw.logger).Log(logArgs...)
 
 	return newCompactedBlocks, nil
+}
+
+// compactSecondaryBlocks compacts the secondary format (data.<ver> + meta.<ver>.json)
+// co-located in the same block directories as primaryInputs, writing each compacted
+// secondary block into the corresponding primaryOutputs BlockID.
+func (rw *readerWriter) compactSecondaryBlocks(
+	ctx context.Context,
+	tenantID string,
+	primaryInputs []*backend.BlockMeta,
+	primaryOutputs []*backend.BlockMeta,
+	baseOpts common.CompactionOptions,
+) error {
+	secVersion := primaryInputs[0].Options[backend.OptionSecondaryVersion]
+	if secVersion == "" {
+		return nil
+	}
+
+	secEnc, err := encoding.FromVersion(secVersion)
+	if err != nil {
+		return fmt.Errorf("secondary encoding %s: %w", secVersion, err)
+	}
+	if !secEnc.CompactionSupported() {
+		return fmt.Errorf("compaction not supported for secondary block version %s", secVersion)
+	}
+
+	secInputs := make([]*backend.BlockMeta, 0, len(primaryInputs))
+	for _, pm := range primaryInputs {
+		sm, err := backend.ReadSecondaryBlockMeta(ctx, rw.r, uuid.UUID(pm.BlockID), tenantID, secVersion)
+		if err != nil {
+			if errors.Is(err, backend.ErrDoesNotExist) {
+				level.Warn(rw.logger).Log(
+					"msg", "skipping block missing secondary meta during compaction",
+					"tenantID", tenantID,
+					"blockID", pm.BlockID.String(),
+					"secondary_version", secVersion,
+				)
+				continue
+			}
+			return fmt.Errorf("reading secondary %s meta for block %s: %w", secVersion, pm.BlockID, err)
+		}
+		secInputs = append(secInputs, sm)
+	}
+
+	if len(secInputs) < 2 {
+		return nil
+	}
+
+	secStart := time.Now()
+	secOpts := baseOpts
+	secOpts.OutputBlockID = func(index int) backend.UUID {
+		if index < len(primaryOutputs) {
+			return primaryOutputs[index].BlockID
+		}
+		return backend.NewUUID()
+	}
+
+	secWriter := backend.NewSecondaryWriter(rw.w, secVersion)
+	secOutputs, err := secEnc.NewCompactor(secOpts).Compact(ctx, rw.logger, rw.r, secWriter, secInputs)
+	if err != nil {
+		return fmt.Errorf("compacting secondary %s blocks: %w", secVersion, err)
+	}
+
+	outputIDs := make([]string, 0, len(secOutputs))
+	for _, m := range secOutputs {
+		outputIDs = append(outputIDs, m.BlockID.String())
+	}
+	level.Info(rw.logger).Log(
+		"msg", "secondary compaction complete",
+		"elapsed", time.Since(secStart),
+		"tenant", tenantID,
+		"primary_version", primaryInputs[0].Version,
+		"secondary_version", secVersion,
+		"output_block_ids", strings.Join(outputIDs, ","),
+	)
+	return nil
 }
 
 // MarkCompacted marks the old blocks as compacted and adds the new blocks to the blocklist.  No backend changes are made.

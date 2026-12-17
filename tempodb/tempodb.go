@@ -468,6 +468,26 @@ func (rw *readerWriter) TraceByIDBlockMetas(ctx context.Context, tenantID string
 	return metas
 }
 
+// SecondaryBlockMeta reads meta.<version>.json for a secondary format co-located
+// in the same block directory as a primary block.
+func (rw *readerWriter) SecondaryBlockMeta(ctx context.Context, tenantID string, blockID backend.UUID, version string) (*backend.BlockMeta, error) {
+	return backend.ReadSecondaryBlockMeta(ctx, rw.r, uuid.UUID(blockID), tenantID, version)
+}
+
+// openBlock opens meta, loading meta.<version>.json when meta was routed to a
+// co-located secondary format (signaled by FooterSize == 0).
+func (rw *readerWriter) openBlock(ctx context.Context, meta *backend.BlockMeta) (common.BackendBlock, error) {
+	if meta.FooterSize == 0 {
+		secMeta, err := backend.ReadSecondaryBlockMeta(ctx, rw.r, uuid.UUID(meta.BlockID), meta.TenantID, meta.Version)
+		if err == nil {
+			meta = secMeta
+		} else if !errors.Is(err, backend.ErrDoesNotExist) {
+			return nil, fmt.Errorf("reading secondary block meta %s for block %s: %w", backend.SecondaryMetaName(meta.Version), meta.BlockID, err)
+		}
+	}
+	return encoding.OpenBlock(meta, rw.r)
+}
+
 func (rw *readerWriter) findInBlocks(ctx context.Context, logger gkLog.Logger, id common.ID, blocks []interface{}, opts common.SearchOptions) ([]*tempopb.TraceByIDResponse, []error, error) {
 	if rw.cfg != nil && rw.cfg.Search != nil {
 		rw.cfg.Search.ApplyToOptions(&opts)
@@ -475,7 +495,7 @@ func (rw *readerWriter) findInBlocks(ctx context.Context, logger gkLog.Logger, i
 
 	partialTraces, funcErrs, err := rw.pool.RunJobs(ctx, blocks, func(ctx context.Context, payload interface{}) (interface{}, error) {
 		meta := payload.(*backend.BlockMeta)
-		block, err := encoding.OpenBlock(meta, rw.r)
+		block, err := rw.openBlock(ctx, meta)
 		if err != nil {
 			return nil, fmt.Errorf("error opening block for reading, blockID: %s: %w", meta.BlockID.String(), err)
 		}
@@ -508,7 +528,7 @@ func (rw *readerWriter) findInBlocks(ctx context.Context, logger gkLog.Logger, i
 // Search the given block.  This method takes the pre-loaded block meta instead of a block ID, which
 // eliminates a read per search request.
 func (rw *readerWriter) Search(ctx context.Context, meta *backend.BlockMeta, req *tempopb.SearchRequest, opts common.SearchOptions) (*tempopb.SearchResponse, error) {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +545,7 @@ func (rw *readerWriter) SearchTags(ctx context.Context, meta *backend.BlockMeta,
 		return nil, fmt.Errorf("unknown scope: %s", scope)
 	}
 
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -563,7 +583,7 @@ func (rw *readerWriter) SearchTags(ctx context.Context, meta *backend.BlockMeta,
 }
 
 func (rw *readerWriter) SearchTagValues(ctx context.Context, meta *backend.BlockMeta, req *tempopb.SearchTagValuesBlockRequest, opts common.SearchOptions) (response *tempopb.SearchTagValuesResponse, err error) {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return &tempopb.SearchTagValuesResponse{}, err
 	}
@@ -585,7 +605,7 @@ func (rw *readerWriter) SearchTagValues(ctx context.Context, meta *backend.Block
 }
 
 func (rw *readerWriter) SearchTagValuesV2(ctx context.Context, meta *backend.BlockMeta, req *tempopb.SearchTagValuesRequest, opts common.SearchOptions) (*tempopb.SearchTagValuesV2Response, error) {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -621,7 +641,7 @@ func (rw *readerWriter) SearchTagValuesV2(ctx context.Context, meta *backend.Blo
 
 // Fetch only uses rw.r which has caching enabled
 func (rw *readerWriter) Fetch(ctx context.Context, meta *backend.BlockMeta, req traceql.FetchSpansRequest, opts common.SearchOptions) (traceql.FetchSpansResponse, error) {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return traceql.FetchSpansResponse{}, err
 	}
@@ -631,7 +651,7 @@ func (rw *readerWriter) Fetch(ctx context.Context, meta *backend.BlockMeta, req 
 }
 
 func (rw *readerWriter) FetchSpans(ctx context.Context, meta *backend.BlockMeta, req traceql.FetchSpansRequest, opts common.SearchOptions) (traceql.FetchSpansOnlyResponse, error) {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return traceql.FetchSpansOnlyResponse{}, err
 	}
@@ -641,7 +661,7 @@ func (rw *readerWriter) FetchSpans(ctx context.Context, meta *backend.BlockMeta,
 }
 
 func (rw *readerWriter) FetchTagValues(ctx context.Context, meta *backend.BlockMeta, req traceql.FetchTagValuesRequest, cb traceql.FetchTagValuesCallback, mcb common.MetricsCallback, opts common.SearchOptions) error {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return err
 	}
@@ -651,7 +671,7 @@ func (rw *readerWriter) FetchTagValues(ctx context.Context, meta *backend.BlockM
 }
 
 func (rw *readerWriter) FetchTagNames(ctx context.Context, meta *backend.BlockMeta, req traceql.FetchTagsRequest, cb traceql.FetchTagsCallback, mcb common.MetricsCallback, opts common.SearchOptions) error {
-	block, err := encoding.OpenBlock(meta, rw.r)
+	block, err := rw.openBlock(ctx, meta)
 	if err != nil {
 		return err
 	}

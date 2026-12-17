@@ -42,15 +42,15 @@ var metricBlockBuilderFlushSize = promauto.NewHistogram(prometheus.HistogramOpts
 })
 
 type tenantStore struct {
-	tenantID         string
-	idGenerator      util.IDGenerator
-	cfg              BlockConfig
-	startTime        time.Time
-	cycleDuration    time.Duration
-	slackDuration    time.Duration
-	logger           log.Logger
-	overrides        Overrides
-	enc              encoding.VersionedEncoding
+	tenantID          string
+	idGenerator       util.IDGenerator
+	cfg               BlockConfig
+	startTime         time.Time
+	cycleDuration     time.Duration
+	slackDuration     time.Duration
+	logger            log.Logger
+	overrides         Overrides
+	encs             []encoding.VersionedEncoding // the primary, then the optional secondary
 	wal              *wal.WAL
 	noCompactBlockID *backend.UUID
 	minRecordTime    time.Time
@@ -59,7 +59,7 @@ type tenantStore struct {
 	liveTraces *livetraces.LiveTraces[[]byte]
 }
 
-func newTenantStore(tenantID string, partitionID, startOffset uint64, startTime time.Time, cycleDuration, slackDuration time.Duration, cfg BlockConfig, logger log.Logger, wal *wal.WAL, enc encoding.VersionedEncoding, o Overrides) (*tenantStore, error) {
+func newTenantStore(tenantID string, partitionID, startOffset uint64, startTime time.Time, cycleDuration, slackDuration time.Duration, cfg BlockConfig, logger log.Logger, wal *wal.WAL, encs []encoding.VersionedEncoding, o Overrides) (*tenantStore, error) {
 	cfg.CreateWithNoCompactFlag = true // blockbuilder creates blocks with the nocompact flag set by default
 
 	s := &tenantStore{
@@ -72,7 +72,7 @@ func newTenantStore(tenantID string, partitionID, startOffset uint64, startTime 
 		logger:        logger,
 		overrides:     o,
 		wal:           wal,
-		enc:           enc,
+		encs:          encs,
 		liveTraces:    livetraces.New(func(b []byte) uint64 { return uint64(len(b)) }, 0, 0, tenantID), // passing 0s for max idle and live time b/c block builder doesn't cut idle traces
 	}
 
@@ -144,76 +144,85 @@ func (s *tenantStore) Flush(ctx context.Context, r tempodb.Reader, w tempodb.Wri
 	// TODO - Check if the existing block can be reused and exit early
 
 	if len(existingBlocksToBeCompacted) > 0 {
-		for _, blockID := range existingBlocksToBeCompacted {
+		for _, existingID := range existingBlocksToBeCompacted {
 			level.Warn(s.logger).Log(
 				"msg", "Marking existing block compacted",
 				"tenant", s.tenantID,
-				"blockid", blockID,
+				"blockid", existingID,
 			)
-			span.AddEvent("marking existing block compacted", trace.WithAttributes(attribute.String("block_id", blockID.String())))
-			if err := c.MarkBlockCompacted(s.tenantID, blockID); err != nil {
+			span.AddEvent("marking existing block compacted", trace.WithAttributes(attribute.String("block_id", existingID.String())))
+			if err := c.MarkBlockCompacted(s.tenantID, existingID); err != nil {
 				return err
 			}
 		}
 	}
 
-	// Initial meta for creating the block
-	meta := backend.NewBlockMeta(s.tenantID, uuid.UUID(blockID), s.enc.Version())
-	meta.DedicatedColumns = s.getDedicatedColumns()
-	meta.ReplicationFactor = 1
-	meta.TotalObjects = int64(s.liveTraces.Len())
-
 	var (
-		st     = time.Now()
-		l      = s.wal.LocalBackend()
-		reader = backend.NewReader(l)
-		writer = backend.NewWriter(l)
-		iter   = newLiveTracesIter(s.liveTraces)
-	)
-	defer iter.Close()
-
-	level.Info(s.logger).Log(
-		"msg", "Flushing block",
-		"tenant", s.tenantID,
-		"blockid", meta.BlockID,
-		"meta", meta,
+		st          = time.Now()
+		l           = s.wal.LocalBackend()
+		localReader = backend.NewReader(l)
+		localWriter = backend.NewWriter(l)
 	)
 
-	newMeta, err := s.enc.CreateBlock(ctx, &s.cfg.BlockConfig, meta, iter, reader, writer)
+	// Build each encoding into the same local block directory. The primary runs first so
+	// its bloom-* shards exist in the local directory for CopyBlock and its Options carry
+	// secondary_version when a secondary encoding is configured.
+	primaryEnc := s.encs[0]
+	var secondaryVersion string
+	if len(s.encs) > 1 {
+		secondaryVersion = s.encs[1].Version()
+	}
+
+	primaryMeta, err := s.createLocalBlock(ctx, primaryEnc, blockID, secondaryVersion, localReader, localWriter, true, len(s.encs) > 1)
+	if err != nil {
+		return err
+	}
+	primaryBlock, err := primaryEnc.OpenBlock(primaryMeta, localReader)
 	if err != nil {
 		return err
 	}
 
-	if n, err := iter.DedupedSpans(); err != nil {
-		level.Error(s.logger).Log("msg", "failed to get deduped spans count", "err", err)
-	} else if n > 0 {
-		metricDedupedSpans.WithLabelValues(s.tenantID).Add(float64(n))
+	// Build and ship the optional secondary format BEFORE shipping primary meta.json so
+	// data.<ver> and meta.<ver>.json are already in object storage when the block becomes
+	// visible in the blocklist.
+	if len(s.encs) > 1 {
+		secEnc := s.encs[1]
+		secWriter := backend.NewSecondaryWriter(localWriter, secEnc.Version())
+		secMeta, err := s.createLocalBlock(ctx, secEnc, blockID, "", localReader, secWriter, false, false)
+		if err != nil {
+			_ = l.ClearBlock(uuid.UUID(blockID), s.tenantID)
+			return err
+		}
+		secBlock, err := secEnc.OpenBlock(secMeta, localReader)
+		if err != nil {
+			_ = l.ClearBlock(uuid.UUID(blockID), s.tenantID)
+			return err
+		}
+		if err := w.WriteBlock(ctx, NewSecondaryWriteableBlock(secBlock, localReader, localWriter)); err != nil {
+			span.RecordError(err)
+			_ = l.ClearBlock(uuid.UUID(blockID), s.tenantID)
+			return err
+		}
+		span.AddEvent("wrote secondary block to backend", trace.WithAttributes(
+			attribute.String("block_id", secMeta.BlockID.String()),
+			attribute.String("version", secMeta.Version),
+		))
 	}
 
-	// Update meta timestamps which couldn't be known until we unmarshaled
-	// all of the traces.
-	start, end := iter.MinMaxTimestamps()
-	newMeta.StartTime, newMeta.EndTime = s.adjustTimeRangeForSlack(time.Unix(0, int64(start)), time.Unix(0, int64(end)))
-
-	newBlock, err := s.enc.OpenBlock(newMeta, reader)
-	if err != nil {
-		return err
-	}
-
-	if err := w.WriteBlock(ctx, NewWriteableBlock(newBlock, reader, writer)); err != nil {
+	if err := w.WriteBlock(ctx, NewWriteableBlock(primaryBlock, localReader, localWriter)); err != nil {
 		span.RecordError(err)
 		return err
 	}
-	s.noCompactBlockID = &newMeta.BlockID
-	span.AddEvent("wrote block to backend", trace.WithAttributes(attribute.String("block_id", newMeta.BlockID.String())))
+	s.noCompactBlockID = &primaryMeta.BlockID
+	span.AddEvent("wrote block to backend", trace.WithAttributes(attribute.String("block_id", primaryMeta.BlockID.String())))
 
 	metricBlockBuilderFlushedBlocks.WithLabelValues(s.tenantID).Inc()
-	metricBlockBuilderFlushSize.Observe(float64(newMeta.Size_))
+	metricBlockBuilderFlushSize.Observe(float64(primaryMeta.Size_))
 
-	if err := s.wal.LocalBackend().ClearBlock(uuid.UUID(newMeta.BlockID), s.tenantID); err != nil {
+	if err := l.ClearBlock(uuid.UUID(primaryMeta.BlockID), s.tenantID); err != nil {
 		return err
 	}
-	span.AddEvent("cleared block from wal", trace.WithAttributes(attribute.String("block_id", newMeta.BlockID.String())))
+	span.AddEvent("cleared block from wal", trace.WithAttributes(attribute.String("block_id", primaryMeta.BlockID.String())))
 
 	logger := s.logger
 	if !s.minRecordTime.IsZero() {
@@ -226,12 +235,67 @@ func (s *tenantStore) Flush(ctx context.Context, r tempodb.Reader, w tempodb.Wri
 	level.Info(logger).Log(
 		"msg", "Flushed block",
 		"tenant", s.tenantID,
-		"blockid", newMeta.BlockID,
+		"blockid", primaryMeta.BlockID,
 		"elapsed", time.Since(st),
-		"meta", newMeta,
+		"meta", primaryMeta,
 	)
 
 	return nil
+}
+
+// createLocalBlock writes the live traces into the local WAL backend in enc's format.
+// first records the deduped spans metric once per flush; keep retains liveTraces for a
+// subsequent secondary pass.
+func (s *tenantStore) createLocalBlock(
+	ctx context.Context,
+	enc encoding.VersionedEncoding,
+	blockID backend.UUID,
+	secondaryVersion string,
+	reader backend.Reader,
+	writer backend.Writer,
+	first, keep bool,
+) (*backend.BlockMeta, error) {
+	ctx, span := tracer.Start(ctx, "tenantStore.createLocalBlock", trace.WithAttributes(attribute.String("version", enc.Version())))
+	defer span.End()
+
+	meta := backend.NewBlockMeta(s.tenantID, uuid.UUID(blockID), enc.Version())
+	meta.DedicatedColumns = s.getDedicatedColumns()
+	meta.ReplicationFactor = 1
+	meta.TotalObjects = int64(s.liveTraces.Len())
+	if secondaryVersion != "" {
+		meta.Options = map[string]string{
+			backend.OptionSecondaryVersion: secondaryVersion,
+		}
+	}
+
+	iter := newLiveTracesIter(s.liveTraces, keep)
+	defer iter.Close()
+
+	level.Info(s.logger).Log(
+		"msg", "Flushing block",
+		"tenant", s.tenantID,
+		"blockid", meta.BlockID,
+		"meta", meta,
+	)
+
+	newMeta, err := enc.CreateBlock(ctx, &s.cfg.BlockConfig, meta, iter, reader, writer)
+	if err != nil {
+		return nil, err
+	}
+
+	if first {
+		if n, err := iter.DedupedSpans(); err != nil {
+			level.Error(s.logger).Log("msg", "failed to get deduped spans count", "err", err)
+		} else if n > 0 {
+			metricDedupedSpans.WithLabelValues(s.tenantID).Add(float64(n))
+		}
+	}
+
+	// Update meta timestamps which couldn't be known until we unmarshaled
+	// all of the traces.
+	start, end := iter.MinMaxTimestamps()
+	newMeta.StartTime, newMeta.EndTime = s.adjustTimeRangeForSlack(time.Unix(0, int64(start)), time.Unix(0, int64(end)))
+	return newMeta, nil
 }
 
 func (s *tenantStore) AllowCompaction(ctx context.Context, w tempodb.Writer) error {
